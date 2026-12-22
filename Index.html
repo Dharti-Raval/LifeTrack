@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title><?= appName ?></title>
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="header-card">
+      <div class="header-top">
+        <div>
+          <h1 class="brand-title"><?= appName ?></h1>
+          <p class="brand-sub">Private Personal Daily Progress Tracker (IST)</p>
+        </div>
+        <div id="istTodayBadge" class="ist-badge">Loading IST date...</div>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="Main sections">
+      <button type="button" class="tab-btn active" data-tab="checklist">Checklist</button>
+      <button type="button" class="tab-btn" data-tab="tasks">Manage Tasks</button>
+      <button type="button" class="tab-btn" data-tab="history">History &amp; Reports</button>
+    </nav>
+
+    <div id="globalAlert" class="banner hidden" role="alert"></div>
+
+    <!-- TAB 1: DAILY CHECKLIST -->
+    <section id="tab-checklist">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 id="checklistHeading" class="card-title">Checklist</h2>
+            <small id="checklistSubheading" style="color: var(--text-muted);"></small>
+          </div>
+          <div class="date-controls">
+            <input type="date" id="datePicker" aria-label="Select checklist date" />
+            <button type="button" id="todayJumpBtn" class="btn btn-outline btn-sm">Today</button>
+          </div>
+        </div>
+
+        <div id="pastDateBanner" class="banner banner-warn hidden">
+          Viewing a past date. Submitting updates will be recorded as a historical / late correction without deleting prior records.
+        </div>
+
+        <div id="postAdditionBanner" class="banner banner-info hidden">
+          New task(s) were added after your earlier submission today. Review and click <strong>Update &amp; Resubmit</strong> to save them.
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-meta">
+            <span id="progressLabel">0 / 0 tasks completed</span>
+            <span id="progressPct">0%</span>
+          </div>
+          <div class="progress-bar">
+            <div id="progressFill" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <div id="checklistItems" class="checklist-list"></div>
+
+        <div class="field-group" style="margin-top: 14px;">
+          <label class="field-label" for="reflectionInput">Daily Reflection (optional)</label>
+          <textarea id="reflectionInput" rows="3" maxlength="4000" placeholder="What went well today? Any blockers or adjustments for tomorrow?"></textarea>
+        </div>
+
+        <button type="button" id="submitChecklistBtn" class="btn btn-primary btn-block">
+          Submit Daily Progress
+        </button>
+      </div>
+
+      <!-- Post-Submission Confirmation & Add More Tasks Prompt -->
+      <div id="confirmationCard" class="card hidden">
+        <div class="banner banner-success" style="margin-bottom: 12px;">
+          <strong id="confirmTitle">Progress saved!</strong>
+          <div id="confirmDetails" style="margin-top: 4px; font-size: 0.88rem;"></div>
+        </div>
+        <div style="margin-bottom: 10px; font-weight: 600;">
+          Would you like to add more tasks?
+        </div>
+        <p style="margin: 0 0 12px; font-size: 0.88rem; color: var(--text-muted);">
+          Any new task due today activates immediately and appears on today's checklist while preserving your existing submission.
+        </p>
+        <div class="row-actions">
+          <button type="button" id="quickAddOneBtn" class="btn btn-primary btn-sm">Add 1 Task</button>
+          <button type="button" id="quickAddMultiBtn" class="btn btn-secondary btn-sm">Add Multiple Tasks</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: DYNAMIC TASK MANAGEMENT -->
+    <section id="tab-tasks" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Add One or Multiple Tasks</h2>
+          <button type="button" id="addTaskRowBtn" class="btn btn-outline btn-sm">+ Add Another Task</button>
+        </div>
+        <div id="taskBuilderRows"></div>
+        <div class="row-actions" style="margin-top: 8px;">
+          <button type="button" id="saveNewTasksBtn" class="btn btn-primary">Save Task(s)</button>
+          <button type="button" id="resetTaskRowsBtn" class="btn btn-secondary">Clear</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Existing Tasks</h2>
+          <label style="font-size: 0.86rem; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+            <input type="checkbox" id="showInactiveToggle" checked /> Show inactive
+          </label>
+        </div>
+        <div id="tasksList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: HISTORY & WEEKLY REPORTS -->
+    <section id="tab-history" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Recent Daily Log (Click to Review / Correct)</h2>
+        </div>
+        <div id="recentLogsList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Weekly &amp; 14-Day Challenge Reports</h2>
+        </div>
+        <div id="weeklyReportsList"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Edit Task Modal Card -->
+  <div id="editModalOverlay" class="modal-overlay hidden">
+    <div class="card modal-card">
+      <div class="card-header">
+        <h3 class="card-title">Edit Task (Preserves Historical Data)</h3>
+        <button type="button" id="closeEditModalBtn" class="btn btn-outline btn-sm">Close</button>
+      </div>
+      <div id="editTaskFormContainer"></div>
+      <div class="row-actions" style="margin-top: 10px;">
+        <button type="button" id="saveEditTaskBtn" class="btn btn-primary">Save Changes</button>
+        <button type="button" id="cancelEditTaskBtn" class="btn btn-secondary">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    window.LIFETRACK_INITIAL_DATE = <?= JSON.stringify(initialDate) ?>;
+  </script>
+  <?!= include('Client'); ?>
+</body>
+</html>

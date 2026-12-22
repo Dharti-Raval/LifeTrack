@@ -1,0 +1,746 @@
+<script>
+(function () {
+  'use strict';
+
+  var WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  var state = {
+    todayYMD: window.LIFETRACK_INITIAL_DATE || '',
+    targetYMD: window.LIFETRACK_INITIAL_DATE || '',
+    checklist: null,
+    tasks: [],
+    recentLogs: [],
+    reports: [],
+    draftCompletions: {},
+    editingTaskId: null
+  };
+
+  function el(id) { return document.getElementById(id); }
+
+  function showAlert(message, type) {
+    var box = el('globalAlert');
+    box.className = 'banner ' + (type === 'error' ? 'banner-error' : (type === 'success' ? 'banner-success' : 'banner-info'));
+    box.textContent = message;
+    box.classList.remove('hidden');
+  }
+
+  function clearAlert() {
+    el('globalAlert').classList.add('hidden');
+  }
+
+  function setBusy(button, busy, busyText, idleText) {
+    if (!button) return;
+    button.disabled = busy;
+    if (busy && busyText) button.textContent = busyText;
+    if (!busy && idleText) button.textContent = idleText;
+  }
+
+  function callServer(fnName) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        reject(new Error('Apps Script runtime (google.script.run) is not available in local preview.'));
+        return;
+      }
+      var runner = google.script.run
+        .withSuccessHandler(resolve)
+        .withFailureHandler(function (err) {
+          reject(err && err.message ? new Error(err.message) : new Error(String(err)));
+        });
+      runner[fnName].apply(runner, args);
+    });
+  }
+
+  function switchTab(tabName) {
+    var btns = document.querySelectorAll('.tab-btn');
+    btns.forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-tab') === tabName);
+    });
+    ['checklist', 'tasks', 'history'].forEach(function (name) {
+      el('tab-' + name).classList.toggle('hidden', name !== tabName);
+    });
+  }
+
+  function loadAppState(dateOpt) {
+    clearAlert();
+    return callServer('apiGetAppState', dateOpt || state.targetYMD)
+      .then(function (res) {
+        state.todayYMD = res.todayYMD;
+        state.targetYMD = res.targetYMD;
+        state.checklist = res.checklist;
+        state.tasks = res.tasks || [];
+        state.recentLogs = res.recentLogs || [];
+        state.reports = res.reports || [];
+
+        state.draftCompletions = {};
+        (state.checklist.items || []).forEach(function (it) {
+          state.draftCompletions[it.task_id] = Boolean(it.completed);
+        });
+
+        renderAll();
+      })
+      .catch(function (err) {
+        showAlert(err.message, 'error');
+      });
+  }
+
+  function renderAll() {
+    el('istTodayBadge').textContent = 'Today (IST): ' + state.todayYMD;
+    el('datePicker').value = state.targetYMD;
+    el('datePicker').max = state.todayYMD;
+
+    renderChecklist();
+    renderTasksList();
+    renderHistoryAndReports();
+  }
+
+  function renderChecklist() {
+    var cl = state.checklist;
+    if (!cl) return;
+
+    var isPast = state.targetYMD < state.todayYMD;
+    el('checklistHeading').textContent = isPast ? ('Historical Checklist: ' + state.targetYMD) : ("Today's Checklist: " + state.targetYMD);
+    var statusText = 'Status: ' + cl.status.toUpperCase();
+    if (cl.submitted_at) statusText += ' • First submitted: ' + cl.submitted_at;
+    if (cl.submission_count > 1) statusText += ' • Updates: ' + cl.submission_count;
+    el('checklistSubheading').textContent = statusText;
+
+    el('pastDateBanner').classList.toggle('hidden', !isPast);
+    el('postAdditionBanner').classList.toggle('hidden', !cl.hasUnsubmittedAdditions);
+
+    el('reflectionInput').value = cl.reflection || '';
+
+    var container = el('checklistItems');
+    container.innerHTML = '';
+
+    var items = cl.items || [];
+    if (items.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = 'No tasks are due on ' + state.targetYMD + '. Open "Manage Tasks" to add tasks anytime.';
+      container.appendChild(empty);
+    } else {
+      items.forEach(function (item) {
+        var checked = Boolean(state.draftCompletions[item.task_id]);
+
+        var label = document.createElement('label');
+        label.className = 'task-item' + (checked ? ' checked' : '');
+
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = 'task-checkbox';
+        cb.checked = checked;
+        cb.addEventListener('change', function () {
+          state.draftCompletions[item.task_id] = cb.checked;
+          label.classList.toggle('checked', cb.checked);
+          updateLiveProgressBar();
+        });
+
+        var body = document.createElement('div');
+        body.className = 'task-body';
+
+        var titleRow = document.createElement('div');
+        titleRow.className = 'task-title-row';
+
+        var nameSpan = document.createElement('span');
+        nameSpan.className = 'task-name';
+        nameSpan.textContent = item.name;
+        titleRow.appendChild(nameSpan);
+
+        var freqPill = document.createElement('span');
+        freqPill.className = 'pill';
+        freqPill.textContent = item.frequency;
+        titleRow.appendChild(freqPill);
+
+        var statusPill = document.createElement('span');
+        statusPill.className = 'pill pill-' + (item.status === 'completed' ? 'completed' : (item.status === 'missed' ? 'missed' : 'pending'));
+        statusPill.textContent = item.status;
+        titleRow.appendChild(statusPill);
+
+        body.appendChild(titleRow);
+
+        if (item.description) {
+          var desc = document.createElement('p');
+          desc.className = 'task-desc';
+          desc.textContent = item.description;
+          body.appendChild(desc);
+        }
+
+        label.appendChild(cb);
+        label.appendChild(body);
+        container.appendChild(label);
+      });
+    }
+
+    var submitBtn = el('submitChecklistBtn');
+    if (isPast) {
+      submitBtn.textContent = 'Save Historical Correction';
+    } else if (cl.submission_count > 0) {
+      submitBtn.textContent = 'Update & Resubmit Today\'s Progress';
+    } else {
+      submitBtn.textContent = 'Submit Daily Progress';
+    }
+
+    updateLiveProgressBar();
+  }
+
+  function updateLiveProgressBar() {
+    var items = (state.checklist && state.checklist.items) ? state.checklist.items : [];
+    var total = items.length;
+    var done = 0;
+    items.forEach(function (it) {
+      if (state.draftCompletions[it.task_id]) done++;
+    });
+    var pct = total > 0 ? Math.round((done / total) * 1000) / 10 : 0;
+    el('progressLabel').textContent = done + ' / ' + total + ' tasks completed';
+    el('progressPct').textContent = pct + '%';
+    el('progressFill').style.width = pct + '%';
+  }
+
+  function handleChecklistSubmit() {
+    clearAlert();
+    var btn = el('submitChecklistBtn');
+    var originalText = btn.textContent;
+    setBusy(btn, true, 'Saving...', originalText);
+
+    var payload = {
+      date: state.targetYMD,
+      completions: state.draftCompletions,
+      reflection: el('reflectionInput').value
+    };
+
+    callServer('apiSubmitChecklist', payload)
+      .then(function (res) {
+        state.checklist = res.checklist;
+        state.draftCompletions = {};
+        (state.checklist.items || []).forEach(function (it) {
+          state.draftCompletions[it.task_id] = Boolean(it.completed);
+        });
+        renderChecklist();
+
+        el('confirmTitle').textContent = res.isLateCorrection
+          ? 'Historical correction saved for ' + res.date
+          : (res.isResubmission ? 'Progress updated & resubmitted for ' + res.date : 'Daily checklist submitted for ' + res.date);
+        el('confirmDetails').textContent =
+          'Completed ' + res.dailyLog.completed_count + '/' + res.dailyLog.total_due +
+          ' (' + res.dailyLog.completion_pct + '%) • Saved at ' + res.dailyLog.last_updated_at +
+          ' • Submissions: ' + res.dailyLog.submission_count;
+        el('confirmationCard').classList.remove('hidden');
+
+        return loadAppState(state.targetYMD);
+      })
+      .catch(function (err) {
+        showAlert(err.message, 'error');
+      })
+      .finally(function () {
+        setBusy(btn, false, null, originalText);
+      });
+  }
+
+  // ========================================================================
+  // Dynamic Task Builder (Single & Multi-Task)
+  // ========================================================================
+
+  function createTaskFormFields(container, initialData, allowRemove) {
+    var row = document.createElement('div');
+    row.className = 'task-builder-row';
+
+    var data = initialData || {
+      name: '',
+      description: '',
+      frequency: 'daily',
+      schedule_param: '',
+      start_date: state.todayYMD || '',
+      end_date: ''
+    };
+
+    row.innerHTML = [
+      '<div class="field-group">',
+      '  <label class="field-label">Task Name *</label>',
+      '  <input type="text" class="tf-name" maxlength="120" placeholder="e.g., 30-min deep study" />',
+      '</div>',
+      '<div class="field-group">',
+      '  <label class="field-label">Description (optional)</label>',
+      '  <input type="text" class="tf-desc" maxlength="500" placeholder="Optional details or success criteria" />',
+      '</div>',
+      '<div class="grid-2">',
+      '  <div class="field-group">',
+      '    <label class="field-label">Frequency *</label>',
+      '    <select class="tf-freq">',
+      '      <option value="daily">Daily</option>',
+      '      <option value="weekdays">Selected Weekdays</option>',
+      '      <option value="weekly">Weekly</option>',
+      '      <option value="monthly">Monthly</option>',
+      '      <option value="once">One-time</option>',
+      '    </select>',
+      '  </div>',
+      '  <div class="field-group tf-param-wrap"></div>',
+      '</div>',
+      '<div class="grid-2">',
+      '  <div class="field-group">',
+      '    <label class="field-label">Start Date (defaults to today IST)</label>',
+      '    <input type="date" class="tf-start" />',
+      '  </div>',
+      '  <div class="field-group">',
+      '    <label class="field-label">End Date (optional)</label>',
+      '    <input type="date" class="tf-end" />',
+      '  </div>',
+      '</div>'
+    ].join('');
+
+    if (allowRemove) {
+      var removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'btn btn-outline btn-sm';
+      removeBtn.textContent = 'Remove Row';
+      removeBtn.addEventListener('click', function () { row.remove(); });
+      row.appendChild(removeBtn);
+    }
+
+    row.querySelector('.tf-name').value = data.name || '';
+    row.querySelector('.tf-desc').value = data.description || '';
+    row.querySelector('.tf-freq').value = data.frequency || 'daily';
+    row.querySelector('.tf-start').value = data.start_date || state.todayYMD || '';
+    row.querySelector('.tf-end').value = data.end_date || '';
+
+    var freqSelect = row.querySelector('.tf-freq');
+    var paramWrap = row.querySelector('.tf-param-wrap');
+
+    function renderParamControls(freq, paramVal) {
+      paramWrap.innerHTML = '';
+      if (freq === 'daily') {
+        paramWrap.innerHTML = '<label class="field-label">Schedule</label><div style="padding:9px 0;font-size:0.88rem;color:var(--text-muted);">Repeats every day from start date</div>';
+      } else if (freq === 'weekdays') {
+        var lbl = document.createElement('label');
+        lbl.className = 'field-label';
+        lbl.textContent = 'Select Weekdays *';
+        paramWrap.appendChild(lbl);
+
+        var pills = document.createElement('div');
+        pills.className = 'weekday-pills';
+        var selected = [];
+        if (Array.isArray(paramVal)) selected = paramVal.map(Number);
+        else if (typeof paramVal === 'string' && paramVal.trim().indexOf('[') === 0) {
+          try { selected = JSON.parse(paramVal).map(Number); } catch (e) { selected = []; }
+        }
+        WEEKDAY_LABELS.forEach(function (name, idx) {
+          var p = document.createElement('label');
+          p.className = 'weekday-pill';
+          var chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.className = 'tf-weekday-cb';
+          chk.value = String(idx);
+          chk.checked = selected.indexOf(idx) !== -1;
+          p.appendChild(chk);
+          p.appendChild(document.createTextNode(name));
+          pills.appendChild(p);
+        });
+        paramWrap.appendChild(pills);
+      } else if (freq === 'weekly') {
+        var wLbl = document.createElement('label');
+        wLbl.className = 'field-label';
+        wLbl.textContent = 'Day of Week *';
+        paramWrap.appendChild(wLbl);
+
+        var sel = document.createElement('select');
+        sel.className = 'tf-weekly-day';
+        WEEKDAY_LABELS.forEach(function (name, idx) {
+          var opt = document.createElement('option');
+          opt.value = String(idx);
+          opt.textContent = name;
+          sel.appendChild(opt);
+        });
+        var istDow = 0;
+        if (state.todayYMD && /^\d{4}-\d{2}-\d{2}$/.test(state.todayYMD)) {
+          var wp = state.todayYMD.split('-').map(Number);
+          istDow = new Date(Date.UTC(wp[0], wp[1] - 1, wp[2])).getUTCDay();
+        } else {
+          istDow = new Date().getDay();
+        }
+        sel.value = (paramVal !== undefined && paramVal !== '') ? String(paramVal) : String(istDow);
+        paramWrap.appendChild(sel);
+      } else if (freq === 'monthly') {
+        var mLbl = document.createElement('label');
+        mLbl.className = 'field-label';
+        mLbl.textContent = 'Day of Month (1–31) *';
+        paramWrap.appendChild(mLbl);
+
+        var num = document.createElement('input');
+        num.type = 'number';
+        num.className = 'tf-monthly-day';
+        num.min = '1';
+        num.max = '31';
+        var defaultDom = (state.todayYMD && /^\d{4}-\d{2}-\d{2}$/.test(state.todayYMD))
+          ? String(Number(state.todayYMD.split('-')[2]))
+          : '1';
+        num.value = (paramVal !== undefined && paramVal !== '') ? String(paramVal) : defaultDom;
+        paramWrap.appendChild(num);
+      } else if (freq === 'once') {
+        var oLbl = document.createElement('label');
+        oLbl.className = 'field-label';
+        oLbl.textContent = 'Target Date *';
+        paramWrap.appendChild(oLbl);
+
+        var dt = document.createElement('input');
+        dt.type = 'date';
+        dt.className = 'tf-once-date';
+        dt.value = (paramVal && /^\d{4}-\d{2}-\d{2}$/.test(paramVal)) ? paramVal : (row.querySelector('.tf-start').value || state.todayYMD || '');
+        paramWrap.appendChild(dt);
+      }
+    }
+
+    renderParamControls(freqSelect.value, data.schedule_param);
+    freqSelect.addEventListener('change', function () {
+      renderParamControls(freqSelect.value, '');
+    });
+
+    container.appendChild(row);
+    return row;
+  }
+
+  function extractTaskFromRow(row) {
+    var freq = row.querySelector('.tf-freq').value;
+    var scheduleParam = '';
+    if (freq === 'weekdays') {
+      var checkedDays = [];
+      row.querySelectorAll('.tf-weekday-cb:checked').forEach(function (cb) {
+        checkedDays.push(Number(cb.value));
+      });
+      scheduleParam = checkedDays;
+    } else if (freq === 'weekly') {
+      scheduleParam = row.querySelector('.tf-weekly-day').value;
+    } else if (freq === 'monthly') {
+      scheduleParam = row.querySelector('.tf-monthly-day').value;
+    } else if (freq === 'once') {
+      scheduleParam = row.querySelector('.tf-once-date').value;
+    }
+
+    return {
+      name: row.querySelector('.tf-name').value.trim(),
+      description: row.querySelector('.tf-desc').value.trim(),
+      frequency: freq,
+      schedule_param: scheduleParam,
+      start_date: row.querySelector('.tf-start').value,
+      end_date: row.querySelector('.tf-end').value
+    };
+  }
+
+  function resetTaskBuilder(rowCount) {
+    var container = el('taskBuilderRows');
+    container.innerHTML = '';
+    var count = rowCount || 1;
+    for (var i = 0; i < count; i++) {
+      createTaskFormFields(container, null, i > 0);
+    }
+  }
+
+  function handleSaveNewTasks() {
+    clearAlert();
+    var rows = el('taskBuilderRows').querySelectorAll('.task-builder-row');
+    var tasksToCreate = [];
+    rows.forEach(function (r) {
+      tasksToCreate.push(extractTaskFromRow(r));
+    });
+
+    var btn = el('saveNewTasksBtn');
+    setBusy(btn, true, 'Saving...', 'Save Task(s)');
+
+    callServer('apiCreateTasks', tasksToCreate)
+      .then(function (res) {
+        resetTaskBuilder(1);
+        var msg = 'Created ' + res.createdTasks.length + ' task(s).';
+        if (res.addedToTodayCount > 0) {
+          msg += ' Added ' + res.addedToTodayCount + ' new task(s) to today\'s checklist—you can check and resubmit them.';
+        }
+        showAlert(msg, 'success');
+        return loadAppState(state.todayYMD);
+      })
+      .catch(function (err) {
+        showAlert(err.message, 'error');
+      })
+      .finally(function () {
+        setBusy(btn, false, null, 'Save Task(s)');
+      });
+  }
+
+  function renderTasksList() {
+    var listEl = el('tasksList');
+    listEl.innerHTML = '';
+    var showInactive = el('showInactiveToggle').checked;
+    var filtered = (state.tasks || []).filter(function (t) {
+      return showInactive || t.active;
+    });
+
+    if (filtered.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = 'No tasks found yet. Add your first task above.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    filtered.forEach(function (task) {
+      var card = document.createElement('div');
+      card.className = 'task-item';
+      card.style.cursor = 'default';
+      card.style.marginBottom = '10px';
+
+      var body = document.createElement('div');
+      body.className = 'task-body';
+
+      var titleRow = document.createElement('div');
+      titleRow.className = 'task-title-row';
+
+      var title = document.createElement('strong');
+      title.textContent = task.name;
+      titleRow.appendChild(title);
+
+      var freqPill = document.createElement('span');
+      freqPill.className = 'pill';
+      freqPill.textContent = formatTaskScheduleLabel(task);
+      titleRow.appendChild(freqPill);
+
+      var activePill = document.createElement('span');
+      activePill.className = 'pill ' + (task.active ? 'pill-completed' : 'pill-missed');
+      activePill.textContent = task.active ? 'Active' : 'Inactive';
+      titleRow.appendChild(activePill);
+
+      body.appendChild(titleRow);
+
+      if (task.description) {
+        var desc = document.createElement('p');
+        desc.className = 'task-desc';
+        desc.textContent = task.description;
+        body.appendChild(desc);
+      }
+
+      var meta = document.createElement('div');
+      meta.style.cssText = 'font-size:0.8rem;color:var(--text-muted);margin-top:5px;';
+      meta.textContent = 'Start: ' + task.start_date + (task.end_date ? (' • End: ' + task.end_date) : '');
+      body.appendChild(meta);
+
+      var actions = document.createElement('div');
+      actions.className = 'row-actions';
+      actions.style.marginTop = '8px';
+
+      var editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn btn-outline btn-sm';
+      editBtn.textContent = 'Edit';
+      editBtn.addEventListener('click', function () { openEditModal(task); });
+      actions.appendChild(editBtn);
+
+      var toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'btn btn-secondary btn-sm';
+      toggleBtn.textContent = task.active ? 'Deactivate' : 'Reactivate';
+      toggleBtn.addEventListener('click', function () {
+        toggleBtn.disabled = true;
+        callServer('apiSetTaskActive', task.task_id, !task.active)
+          .then(function () { return loadAppState(state.targetYMD); })
+          .catch(function (err) { showAlert(err.message, 'error'); });
+      });
+      actions.appendChild(toggleBtn);
+
+      body.appendChild(actions);
+      card.appendChild(body);
+      listEl.appendChild(card);
+    });
+  }
+
+  function formatTaskScheduleLabel(task) {
+    if (task.frequency === 'daily') return 'Daily';
+    if (task.frequency === 'weekdays') {
+      try {
+        var arr = JSON.parse(task.schedule_param || '[]');
+        return 'Weekdays: ' + arr.map(function (d) { return WEEKDAY_LABELS[d]; }).join(', ');
+      } catch (e) {
+        return 'Weekdays';
+      }
+    }
+    if (task.frequency === 'weekly') {
+      return 'Weekly (' + (WEEKDAY_LABELS[Number(task.schedule_param)] || '') + ')';
+    }
+    if (task.frequency === 'monthly') {
+      return 'Monthly (Day ' + task.schedule_param + ')';
+    }
+    if (task.frequency === 'once') {
+      return 'Once (' + task.schedule_param + ')';
+    }
+    return task.frequency;
+  }
+
+  function openEditModal(task) {
+    state.editingTaskId = task.task_id;
+    var container = el('editTaskFormContainer');
+    container.innerHTML = '';
+    createTaskFormFields(container, task, false);
+    el('editModalOverlay').classList.remove('hidden');
+  }
+
+  function closeEditModal() {
+    state.editingTaskId = null;
+    el('editModalOverlay').classList.add('hidden');
+  }
+
+  function handleSaveEditTask() {
+    if (!state.editingTaskId) return;
+    var row = el('editTaskFormContainer').querySelector('.task-builder-row');
+    var patch = extractTaskFromRow(row);
+    var btn = el('saveEditTaskBtn');
+    setBusy(btn, true, 'Saving...', 'Save Changes');
+
+    callServer('apiUpdateTask', state.editingTaskId, patch)
+      .then(function () {
+        closeEditModal();
+        showAlert('Task updated while preserving all historical progress records.', 'success');
+        return loadAppState(state.targetYMD);
+      })
+      .catch(function (err) {
+        showAlert(err.message, 'error');
+      })
+      .finally(function () {
+        setBusy(btn, false, null, 'Save Changes');
+      });
+  }
+
+  function renderHistoryAndReports() {
+    var logsEl = el('recentLogsList');
+    logsEl.innerHTML = '';
+    if (!state.recentLogs || state.recentLogs.length === 0) {
+      var emptyLog = document.createElement('div');
+      emptyLog.className = 'empty-state';
+      emptyLog.textContent = 'No daily logs recorded yet.';
+      logsEl.appendChild(emptyLog);
+    } else {
+      state.recentLogs.forEach(function (log) {
+        var row = document.createElement('div');
+        row.className = 'task-item';
+        row.style.marginBottom = '8px';
+
+        var body = document.createElement('div');
+        body.className = 'task-body';
+        var top = document.createElement('div');
+        top.className = 'task-title-row';
+
+        var dt = document.createElement('strong');
+        dt.textContent = log.date;
+        top.appendChild(dt);
+
+        var pill = document.createElement('span');
+        var pClass = log.status === 'missed' ? 'pill-missed' : (log.status === 'corrected' ? 'pill-corrected' : 'pill-completed');
+        pill.className = 'pill ' + pClass;
+        pill.textContent = log.status;
+        top.appendChild(pill);
+
+        var pct = document.createElement('span');
+        pct.style.fontSize = '0.86rem';
+        pct.textContent = log.completed_count + '/' + log.total_due + ' (' + log.completion_pct + '%)';
+        top.appendChild(pct);
+
+        body.appendChild(top);
+        if (log.reflection) {
+          var ref = document.createElement('p');
+          ref.className = 'task-desc';
+          ref.textContent = 'Reflection: ' + log.reflection;
+          body.appendChild(ref);
+        }
+        row.appendChild(body);
+
+        row.addEventListener('click', function () {
+          switchTab('checklist');
+          loadAppState(log.date);
+        });
+        logsEl.appendChild(row);
+      });
+    }
+
+    var repEl = el('weeklyReportsList');
+    repEl.innerHTML = '';
+    if (!state.reports || state.reports.length === 0) {
+      var emptyRep = document.createElement('div');
+      emptyRep.className = 'empty-state';
+      emptyRep.textContent = 'Weekly reports are generated every Thursday night (Fri–Thu tracking week).';
+      repEl.appendChild(emptyRep);
+    } else {
+      state.reports.forEach(function (rep) {
+        var box = document.createElement('div');
+        box.style.cssText = 'border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px;';
+
+        var title = document.createElement('div');
+        title.style.fontWeight = '700';
+        title.textContent = (rep.report_type === 'weekly_plus_challenge' ? 'Weekly + 14-Day Challenge Report: ' : 'Weekly Report: ') +
+          rep.week_start + ' to ' + rep.week_end;
+        box.appendChild(title);
+
+        var metrics = document.createElement('div');
+        metrics.style.cssText = 'font-size:0.86rem;color:var(--text-muted);margin-top:4px;';
+        metrics.textContent = 'Measured: ' + rep.completed_count + '/' + rep.total_scheduled +
+          ' (' + rep.completion_pct + '%) • Missed: ' + rep.missed_count +
+          ' • Best: ' + rep.best_day + ' • Weakest: ' + rep.weakest_day +
+          ' • Analysis: ' + rep.analysis_source;
+        box.appendChild(metrics);
+
+        var pre = document.createElement('pre');
+        pre.className = 'report-pre';
+        pre.textContent = rep.ai_summary || '';
+        box.appendChild(pre);
+
+        repEl.appendChild(box);
+      });
+    }
+  }
+
+  function initEventListeners() {
+    document.querySelectorAll('.tab-btn').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        switchTab(btn.getAttribute('data-tab'));
+      });
+    });
+
+    el('datePicker').addEventListener('change', function (e) {
+      if (e.target.value) {
+        el('confirmationCard').classList.add('hidden');
+        loadAppState(e.target.value);
+      }
+    });
+
+    el('todayJumpBtn').addEventListener('click', function () {
+      el('confirmationCard').classList.add('hidden');
+      loadAppState(state.todayYMD);
+    });
+
+    el('submitChecklistBtn').addEventListener('click', handleChecklistSubmit);
+
+    el('quickAddOneBtn').addEventListener('click', function () {
+      resetTaskBuilder(1);
+      switchTab('tasks');
+    });
+
+    el('quickAddMultiBtn').addEventListener('click', function () {
+      resetTaskBuilder(2);
+      switchTab('tasks');
+    });
+
+    el('addTaskRowBtn').addEventListener('click', function () {
+      createTaskFormFields(el('taskBuilderRows'), null, true);
+    });
+
+    el('resetTaskRowsBtn').addEventListener('click', function () {
+      resetTaskBuilder(1);
+    });
+
+    el('saveNewTasksBtn').addEventListener('click', handleSaveNewTasks);
+    el('showInactiveToggle').addEventListener('change', renderTasksList);
+
+    el('closeEditModalBtn').addEventListener('click', closeEditModal);
+    el('cancelEditTaskBtn').addEventListener('click', closeEditModal);
+    el('saveEditTaskBtn').addEventListener('click', handleSaveEditTask);
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    initEventListeners();
+    resetTaskBuilder(1);
+    loadAppState(state.targetYMD);
+  });
+})();
+</script>
